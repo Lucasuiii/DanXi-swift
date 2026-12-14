@@ -11,6 +11,8 @@ public actor Authenticator {
 
     /// A mutex-like task reference for serializing login attempts.
     private var task: Task<(), Never>?
+    private var routeTask: Task<Bool, Error>?
+    private var routeEpoch = 0
 
     /// Cache of last successful *business host* login time. Used as a soft TTL
     /// (2 hours) to avoid hitting the auth center on every request.
@@ -37,29 +39,24 @@ public actor Authenticator {
     // MARK: - Public API
 
     public func authenticateRequest(request: URLRequest) async throws -> (Data, URLResponse) {
-        guard let url = request.url, let host = url.host() else { throw LocatableError() }
-
-        if isLogged(host: host), let direct = try await directFetch(request: request) {
-            return direct
-        }
-        
-        _ = try await performAuthenticate(url: url)
-
-        if let retried = try await directFetch(request: request) {
-            return retried
-        }
-
-        throw CampusError.loginFailed
+        guard let url = request.url else { throw LocatableError() }
+        return try await authenticateRequest(request: request, loginURL: url, forceRelogin: false)
     }
 
     public func authenticateRequest(request: URLRequest, loginURL: URL, forceRelogin: Bool = false) async throws -> (Data, URLResponse) {
-        guard let host = request.url?.host else { throw LocatableError() }
-        
-        if (!isLogged(host: host) || forceRelogin)  {
-            _ = try await performAuthenticate(url: loginURL)
+        guard let host = request.url?.host() else { throw LocatableError() }
+
+        if forceRelogin && WebVPNCookieStore.isWebVPNHost(loginURL.host) {
+            _ = try await ensureHealthyRoute(force: true)
         }
-        
-        if let retried = try await directFetch(request: request) {
+
+        if !forceRelogin, isLogged(host: host), let direct = try await directFetchWithRouteRecovery(request: request) {
+            return direct
+        }
+
+        _ = try await performAuthenticate(url: loginURL)
+
+        if let retried = try await directFetchWithRouteRecovery(request: request) {
             return retried
         }
 
@@ -80,6 +77,8 @@ public actor Authenticator {
 
     public func resetLoginStatus() {
         loginStatus.removeAll()
+        WebVPNCookieStore.dropRouteCookies()
+        routeEpoch += 1
     }
 
     // MARK: - Internals
@@ -109,13 +108,57 @@ public actor Authenticator {
         return try await t.value
     }
 
+    private func ensureHealthyRoute(from seenEpoch: Int? = nil, force: Bool = false) async throws -> Bool {
+        if !force, (seenEpoch.map { $0 != routeEpoch } ?? false) || WebVPNCookieStore.hasRouteCookie() {
+            return true
+        }
+        if force, let seenEpoch, seenEpoch != routeEpoch {
+            return true
+        }
+        if let routeTask {
+            return try await routeTask.value
+        }
+
+        let t = Task {
+            if !force, (seenEpoch.map { $0 != routeEpoch } ?? false) || WebVPNCookieStore.hasRouteCookie() {
+                return true
+            }
+            if force, let seenEpoch, seenEpoch != routeEpoch {
+                return true
+            }
+            let ok = try await WebVPNCookieStore.selectHealthyRoute()
+            if ok {
+                routeEpoch += 1
+            } else {
+                loginStatus.removeValue(forKey: WebVPNCookieStore.domain)
+            }
+            return ok
+        }
+        self.routeTask = t
+        defer { self.routeTask = nil }
+        return try await t.value
+    }
+
     /// Perform the SSO login against the authorization center.
     private func performAuthenticate(url: URL) async throws -> (Data, URLResponse) {
         guard let host = url.host() else { throw LocatableError() }
         let session = session(for: url)
-        
-        let (data, response) = try await withSerialTask {
-            try await AuthenticationAPI.authenticate(url, session: session)
+        let isWebVPN = WebVPNCookieStore.isWebVPNHost(host)
+
+        if isWebVPN {
+            _ = try? await ensureHealthyRoute()
+        }
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await withSerialTask {
+                try await AuthenticationAPI.authenticate(url, session: session)
+            }
+        } catch where isWebVPN && WebVPNCookieStore.isTransientError(error) {
+            guard try await ensureHealthyRoute(force: true) else { throw error }
+            (data, response) = try await withSerialTask {
+                try await AuthenticationAPI.authenticate(url, session: session)
+            }
         }
 
         guard response.url?.host != Self.loginHost else {
@@ -124,6 +167,31 @@ public actor Authenticator {
         
         self.loginStatus[host] = Date()
         return (data, response)
+    }
+
+    private func directFetchWithRouteRecovery(request: URLRequest) async throws -> (Data, URLResponse)? {
+        guard WebVPNCookieStore.isWebVPNHost(request.url?.host) else {
+            return try await directFetch(request: request)
+        }
+
+        let epoch = routeEpoch
+        if !WebVPNCookieStore.hasRouteCookie() {
+            _ = try? await ensureHealthyRoute(from: epoch)
+        }
+
+        do {
+            let result = try await directFetch(request: request)
+            if let (_, response) = result,
+               let http = response as? HTTPURLResponse,
+               (500..<600).contains(http.statusCode),
+               try await ensureHealthyRoute(from: epoch, force: true) {
+                return try await directFetch(request: request)
+            }
+            return result
+        } catch where WebVPNCookieStore.isTransientError(error) {
+            guard try await ensureHealthyRoute(from: epoch, force: true) else { throw error }
+            return try await directFetch(request: request)
+        }
     }
 
     
