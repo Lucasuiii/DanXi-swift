@@ -12,10 +12,7 @@ public actor Authenticator {
     /// A mutex-like task reference for serializing login attempts.
     private var task: Task<(), Never>?
     private var routeTask: Task<Int?, Error>?
-    private var routeTaskID: UUID?
     private var routeEpoch = 0
-    private var resetEpoch = 0
-    private var expectedRouteCookie: HTTPCookie?
 
     private let cookieStorage: HTTPCookieStorage
     private let selectRoute: () async throws -> Bool
@@ -78,7 +75,7 @@ public actor Authenticator {
         guard let host = request.url?.host() else { throw LocatableError() }
 
         if forceRelogin && WebVPNCookieStore.isWebVPNHost(loginURL.host) {
-            guard try await ensureHealthyRoute(force: true) != nil else {
+            guard try await ensureHealthyRoute(from: routeEpoch, force: true) != nil else {
                 throw URLError(.timedOut)
             }
         }
@@ -108,15 +105,14 @@ public actor Authenticator {
         loginStatus[host] = Date()
     }
 
-    public func resetLoginStatus() {
-        resetEpoch += 1
+    public func resetLoginStatus() async {
         loginStatus.removeAll()
-        routeTask?.cancel()
-        routeTask = nil
-        routeTaskID = nil
-        expectedRouteCookie = nil
-        WebVPNCookieStore.dropRouteCookies(from: cookieStorage)
         routeEpoch += 1
+        if let active = routeTask {
+            active.cancel()
+            _ = try? await active.value
+        }
+        WebVPNCookieStore.dropRouteCookies(from: cookieStorage)
     }
 
     // MARK: - Internals
@@ -149,85 +145,40 @@ public actor Authenticator {
     private func ensureHealthyRoute(from seenEpoch: Int? = nil, force: Bool = false) async throws -> Int? {
         try Task.checkCancellation()
 
-        // Always await an in-flight route probe first before inspecting cookies or epochs.
-        if let activeTask = routeTask {
-            let epoch = try await activeTask.value
+        while let active = routeTask {
+            let epoch = try await active.value
             try Task.checkCancellation()
-            guard let epoch, WebVPNCookieStore.hasRouteCookie(in: cookieStorage) else {
-                return nil
-            }
-            if !force || seenEpoch.map({ $0 != epoch }) ?? true {
+            guard let epoch else { return nil }
+            if !force || (seenEpoch != nil && seenEpoch != epoch) {
                 return epoch
             }
         }
 
-        if let active = WebVPNCookieStore.routeCookie(in: cookieStorage) {
-            if !force {
-                if expectedRouteCookie == nil {
-                    expectedRouteCookie = active
-                } else if let expected = expectedRouteCookie, active.value != expected.value {
-                    cookieStorage.setCookie(expected)
-                }
-                return routeEpoch
-            }
-            if let seenEpoch, seenEpoch != routeEpoch {
-                if let expected = expectedRouteCookie, active.value != expected.value {
-                    cookieStorage.setCookie(expected)
-                }
+        if WebVPNCookieStore.hasRouteCookie(in: cookieStorage) {
+            if !force || (seenEpoch != nil && seenEpoch != routeEpoch) {
                 return routeEpoch
             }
         }
 
-        let startResetEpoch = resetEpoch
-        let taskID = UUID()
+        let startEpoch = routeEpoch
         let probe = self.selectRoute
         let t = Task<Int?, Error> {
-            defer {
-                if self.routeTaskID == taskID {
-                    self.routeTask = nil
-                    self.routeTaskID = nil
-                }
-            }
+            defer { self.routeTask = nil }
+            let ok = try await probe()
             try Task.checkCancellation()
-            let ok: Bool
-            do {
-                ok = try await probe()
-            } catch {
-                if Task.isCancelled || self.resetEpoch != startResetEpoch {
-                    WebVPNCookieStore.dropRouteCookies(from: self.cookieStorage)
-                    self.expectedRouteCookie = nil
-                }
-                throw error
-            }
-
-            // Discard results from an in-flight probe if resetLoginStatus() ran while suspended.
-            guard self.resetEpoch == startResetEpoch else {
+            guard self.routeEpoch == startEpoch else {
                 WebVPNCookieStore.dropRouteCookies(from: self.cookieStorage)
-                self.expectedRouteCookie = nil
                 return nil
             }
-            try Task.checkCancellation()
-
-            if ok, let chosen = WebVPNCookieStore.routeCookie(in: self.cookieStorage) {
-                self.expectedRouteCookie = chosen
-                self.routeEpoch += 1
-                return self.routeEpoch
+            guard ok, WebVPNCookieStore.hasRouteCookie(in: self.cookieStorage) else {
+                self.loginStatus.removeValue(forKey: WebVPNCookieStore.domain)
+                return nil
             }
-
-            self.expectedRouteCookie = nil
-            self.loginStatus.removeValue(forKey: WebVPNCookieStore.domain)
-            return nil
+            self.routeEpoch += 1
+            return self.routeEpoch
         }
         self.routeTask = t
-        self.routeTaskID = taskID
         return try await t.value
-    }
-
-    private func restoreExpectedRouteIfOverwritten() {
-        guard let expected = expectedRouteCookie else { return }
-        if WebVPNCookieStore.routeCookie(in: cookieStorage)?.value != expected.value {
-            cookieStorage.setCookie(expected)
-        }
     }
 
     /// Perform the SSO login against the authorization center.
@@ -235,12 +186,13 @@ public actor Authenticator {
         guard let host = url.host() else { throw LocatableError() }
         let session = session(for: url)
         let isWebVPN = WebVPNCookieStore.isWebVPNHost(host)
-        let startResetEpoch = resetEpoch
 
+        var usedEpoch = routeEpoch
         if isWebVPN {
-            guard try await ensureHealthyRoute() != nil else {
+            guard let prepared = try await ensureHealthyRoute() else {
                 throw URLError(.timedOut)
             }
+            usedEpoch = prepared
         }
 
         let (data, response): (Data, URLResponse)
@@ -249,8 +201,8 @@ public actor Authenticator {
                 try await self.authenticateEndpoint(url, session)
             }
         } catch where isWebVPN && WebVPNCookieStore.isTransientError(error) {
-            guard resetEpoch == startResetEpoch else { throw CancellationError() }
-            guard try await ensureHealthyRoute(force: true) != nil else { throw error }
+            guard let rotated = try await ensureHealthyRoute(from: usedEpoch, force: true) else { throw error }
+            usedEpoch = rotated
             (data, response) = try await withSerialTask {
                 try await self.authenticateEndpoint(url, session)
             }
@@ -259,18 +211,14 @@ public actor Authenticator {
         guard response.url?.host != Self.loginHost else {
             throw CampusError.loginFailed
         }
-
         if let http = response as? HTTPURLResponse, !(200..<400).contains(http.statusCode) {
             if isWebVPN, (500..<600).contains(http.statusCode) {
-                WebVPNCookieStore.dropRouteCookies(from: cookieStorage)
-                expectedRouteCookie = nil
-                routeEpoch += 1
+                _ = try? await ensureHealthyRoute(from: usedEpoch, force: true)
             }
             throw CampusError.loginFailed
         }
-
-        guard resetEpoch == startResetEpoch else {
-            throw CancellationError()
+        guard routeEpoch == usedEpoch else {
+            throw CampusError.loginFailed
         }
 
         self.loginStatus[host] = Date()
@@ -286,48 +234,28 @@ public actor Authenticator {
         guard let usedEpoch = try await ensureHealthyRoute() else {
             throw URLError(.timedOut)
         }
-        restoreExpectedRouteIfOverwritten()
 
         let canReplay = Self.isSafeToReplay(request)
         do {
             let result = try await directFetch(request: request)
             if let (_, response) = result,
                let http = response as? HTTPURLResponse,
-               (500..<600).contains(http.statusCode) {
-                let recovered = try await tryRecoverRoute(usedEpoch: usedEpoch)
-                if recovered && canReplay {
-                    restoreExpectedRouteIfOverwritten()
-                    return try await directFetch(request: request)
-                }
+               (500..<600).contains(http.statusCode),
+               try await ensureHealthyRoute(from: usedEpoch, force: true) != nil,
+               canReplay {
+                return try await directFetch(request: request)
             }
             return result
         } catch where WebVPNCookieStore.isTransientError(error) {
-            let recovered = try await tryRecoverRoute(usedEpoch: usedEpoch)
-            if recovered && canReplay {
-                restoreExpectedRouteIfOverwritten()
-                return try await directFetch(request: request)
-            }
+            do {
+                if try await ensureHealthyRoute(from: usedEpoch, force: true) != nil, canReplay {
+                    return try await directFetch(request: request)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {}
             throw error
         }
-    }
-
-    private func tryRecoverRoute(usedEpoch: Int) async throws -> Bool {
-        do {
-            return try await recoverRouteAfterFailure(usedEpoch: usedEpoch)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return false
-        }
-    }
-
-    private func recoverRouteAfterFailure(usedEpoch: Int) async throws -> Bool {
-        try Task.checkCancellation()
-        if routeEpoch != usedEpoch {
-            restoreExpectedRouteIfOverwritten()
-            return WebVPNCookieStore.hasRouteCookie(in: cookieStorage)
-        }
-        return try await ensureHealthyRoute(from: usedEpoch, force: true) != nil
     }
 
     private static func isSafeToReplay(_ request: URLRequest) -> Bool {

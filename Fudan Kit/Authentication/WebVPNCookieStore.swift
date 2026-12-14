@@ -39,11 +39,7 @@ public enum WebVPNCookieStore {
     }
 
     public static func hasRouteCookie(in storage: HTTPCookieStorage = .shared) -> Bool {
-        routeCookie(in: storage) != nil
-    }
-
-    public static func routeCookie(in storage: HTTPCookieStorage = .shared) -> HTTPCookie? {
-        (storage.cookies ?? []).first {
+        (storage.cookies ?? []).contains {
             isWebVPNCookie($0)
                 && $0.name == routeCookieName
                 && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -72,35 +68,17 @@ public enum WebVPNCookieStore {
         let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
-        return try await selectHealthyRoute(
-            attempts: attempts,
-            maxDuration: maxDuration,
-            storage: storage
-        ) { request in
-            try await session.data(for: request)
-        }
-    }
-
-    static func selectHealthyRoute(
-        attempts: Int = 8,
-        maxDuration: TimeInterval = 8.0,
-        storage: HTTPCookieStorage = .shared,
-        clock: () -> Date = Date.init,
-        perform: (URLRequest) async throws -> (Data, URLResponse)
-    ) async throws -> Bool {
         guard attempts > 0, maxDuration > 0 else { return false }
-        let deadline = clock().addingTimeInterval(maxDuration)
+        let deadline = Date().addingTimeInterval(maxDuration)
         var probeRequest = constructRequest(loginURL)
         probeRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
 
         for attempt in 0..<attempts {
             try Task.checkCancellation()
-            if attempt > 0, clock() >= deadline {
-                break
-            }
+            if attempt > 0, Date() >= deadline { break }
             dropRouteCookies(from: storage)
             do {
-                let (_, response) = try await perform(probeRequest)
+                let (_, response) = try await session.data(for: probeRequest)
                 if let http = response as? HTTPURLResponse,
                    (200..<400).contains(http.statusCode),
                    hasRouteCookie(in: storage) {
