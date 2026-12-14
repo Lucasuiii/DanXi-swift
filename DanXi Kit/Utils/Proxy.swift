@@ -88,9 +88,13 @@ public class Proxy {
         // check if webvpn returns the correct data format
         if validateResponse(response) {
             return (data, response)
-        } else {
-            return try await FudanKit.Authenticator.shared.authenticateRequest(request: proxiedRequest, loginURL: WebVPNCookieStore.loginURL, forceRelogin: true)
         }
+        let method = (proxiedRequest.httpMethod ?? "GET").uppercased()
+        guard method == "GET" || method == "HEAD" || method == "OPTIONS" else {
+            await FudanKit.Authenticator.shared.resetLoginStatus()
+            throw WebVPNError(url: response.url)
+        }
+        return try await FudanKit.Authenticator.shared.authenticateRequest(request: proxiedRequest, loginURL: WebVPNCookieStore.loginURL, forceRelogin: true)
     }
     
     public func createProxiedURL(url: URL) -> URL {

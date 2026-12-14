@@ -39,7 +39,15 @@ public enum WebVPNCookieStore {
     }
 
     public static func hasRouteCookie(in storage: HTTPCookieStorage = .shared) -> Bool {
-        (storage.cookies ?? []).contains { isWebVPNCookie($0) && $0.name == routeCookieName }
+        routeCookie(in: storage) != nil
+    }
+
+    public static func routeCookie(in storage: HTTPCookieStorage = .shared) -> HTTPCookie? {
+        (storage.cookies ?? []).first {
+            isWebVPNCookie($0)
+                && $0.name == routeCookieName
+                && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 
     public static func dropRouteCookies(from storage: HTTPCookieStorage = .shared) {
@@ -51,35 +59,51 @@ public enum WebVPNCookieStore {
     /// Probes `/login?cas_login=true` after clearing the sticky `route` cookie until the load balancer assigns a healthy backend node.
     @discardableResult
     public static func selectHealthyRoute(
-        attempts: Int = 12,
-        probeTimeout: TimeInterval = 2.0,
+        attempts: Int = 8,
+        probeTimeout: TimeInterval = 1.5,
+        maxDuration: TimeInterval = 8.0,
         storage: HTTPCookieStorage = .shared
     ) async throws -> Bool {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = storage
         config.timeoutIntervalForRequest = probeTimeout
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.urlCache = nil
         let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
-        return try await selectHealthyRoute(attempts: attempts, storage: storage) { request in
+        return try await selectHealthyRoute(
+            attempts: attempts,
+            maxDuration: maxDuration,
+            storage: storage
+        ) { request in
             try await session.data(for: request)
         }
     }
 
     static func selectHealthyRoute(
-        attempts: Int = 12,
+        attempts: Int = 8,
+        maxDuration: TimeInterval = 8.0,
         storage: HTTPCookieStorage = .shared,
+        clock: () -> Date = Date.init,
         perform: (URLRequest) async throws -> (Data, URLResponse)
     ) async throws -> Bool {
-        guard attempts > 0 else { return false }
-        let probeRequest = constructRequest(loginURL)
+        guard attempts > 0, maxDuration > 0 else { return false }
+        let deadline = clock().addingTimeInterval(maxDuration)
+        var probeRequest = constructRequest(loginURL)
+        probeRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
 
-        for _ in 0..<attempts {
+        for attempt in 0..<attempts {
             try Task.checkCancellation()
+            if attempt > 0, clock() >= deadline {
+                break
+            }
             dropRouteCookies(from: storage)
             do {
                 let (_, response) = try await perform(probeRequest)
-                if let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode) {
+                if let http = response as? HTTPURLResponse,
+                   (200..<400).contains(http.statusCode),
+                   hasRouteCookie(in: storage) {
                     return true
                 }
             } catch let error as URLError where isTransientError(error) {
