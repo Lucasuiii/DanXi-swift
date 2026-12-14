@@ -217,7 +217,7 @@ public actor Authenticator {
             }
             throw CampusError.loginFailed
         }
-        guard routeEpoch == usedEpoch else {
+        guard !isWebVPN || routeEpoch == usedEpoch else {
             throw CampusError.loginFailed
         }
 
